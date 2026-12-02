@@ -1,11 +1,7 @@
-// Nonogram solver: exact line DP + fixpoint propagation + budgeted full probing +
-// loopy belief propagation + BP-guided depth-first search. Deterministic: no
-// clock, no Math.random, no environment reads. Every run emits 10 format-valid
-// solution.txt files.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const U = 0, F = 1, E = 2; // unknown / filled / empty
+const U = 0, F = 1, E = 2;
 
 function parsePuzzle(text) {
   const lines = text.trim().split('\n');
@@ -18,7 +14,6 @@ function parsePuzzle(text) {
   };
 }
 
-// ---------- exact line solver (forward/backward DP over block placements) ----------
 class LineSolver {
   constructor(maxL, maxK) {
     this.fwd = new Uint8Array((maxK + 1) * (maxL + 1));
@@ -32,8 +27,7 @@ class LineSolver {
     const L = line.length, k = clue.length;
     const { fwd, bwd, canE, mark, preE, preF } = this;
     const W1 = L + 1, W2 = L + 2;
-    // Scratch buffers are reused across calls: cells never written in a call
-    // (fwd[j][0], bwd[j][L]) must read as 0, so clear them up front.
+
     fwd.fill(0);
     bwd.fill(0);
     for (let i = 0; i < L; i++) {
@@ -100,7 +94,6 @@ class LineSolver {
   }
 }
 
-// ---------- per-puzzle solver ----------
 class Solver {
   constructor(p) {
     this.p = p;
@@ -189,7 +182,6 @@ class Solver {
     return { grid: g2, status: st };
   }
 
-  // Full probing with deterministic caps: per-trial work cap + total probe work cap.
   probe(g, trialCap, probeCap) {
     let st = this.propagate(g, null, null);
     if (st !== 'stuck') return st;
@@ -226,47 +218,54 @@ class Solver {
   solve() {
     const N = this.w * this.h;
     const start = new Int8Array(N);
-    // Root: propagate to fixpoint + budgeted full probing. Probing is worth its
-    // cost here: it collapses the search tree on the big puzzles (i008 needs
-    // ~1k DFS nodes with it, ~80k without).
+
     let st = this.probe(start, 300, 30000);
     if (st === 'solved') return start;
     if (st === 'contradiction') return null;
-    // Belief-propagation marginals from the probed grid: static branch ordering.
-    const beliefs = this.bp(start, 12);
+
+    const nodeCap = this.nodeBudget;
+    const workCeiling = this.budget;
     let solution = null;
-    const visit = (g, changedCell) => {
-      if (solution || this.outOfBudget()) return;
-      if (++this.nodes > this.nodeBudget) return;
-      // Only the changed cell's row/column are dirty: the parent was already
-      // at a fixpoint, so propagation restarts from those two lines.
-      let s;
-      if (changedCell < 0) {
-        s = this.propagate(g, null, null);
-      } else {
-        const dr = new Uint8Array(this.h), dc = new Uint8Array(this.w);
-        dr[(changedCell / this.w) | 0] = 1;
-        dc[changedCell % this.w] = 1;
-        s = this.propagate(g, dr, dc);
-      }
-      if (s === 'solved') { solution = g; return; }
-      if (s !== 'stuck') return;
-      // Branch on the most BP-biased unknown cell, trying its likelier value first.
-      const cell = this.bpBranchCell(g, beliefs);
-      if (cell < 0) return;
-      const order = beliefs[cell] >= 0.5 ? [F, E] : [E, F];
-      for (const v of order) {
-        const g2 = g.slice();
-        g2[cell] = v;
-        visit(g2, cell);
+    for (const rounds of [12, 40]) {
+      const beliefs = this.bp(start, rounds);
+      this.nodes = 0;
+      this.nodeBudget = nodeCap;
+      this.budget = Math.min(workCeiling, this.work + 200000);
+      const visit = (g, changedCell) => {
         if (solution || this.outOfBudget()) return;
-      }
-    };
-    visit(start, -1);
+        if (++this.nodes > this.nodeBudget) return;
+
+        let s;
+        if (changedCell < 0) {
+          s = this.propagate(g, null, null);
+        } else {
+          const dr = new Uint8Array(this.h), dc = new Uint8Array(this.w);
+          dr[(changedCell / this.w) | 0] = 1;
+          dc[changedCell % this.w] = 1;
+          s = this.propagate(g, dr, dc);
+        }
+        if (s === 'solved') { solution = g; return; }
+        if (s !== 'stuck') return;
+
+        const cell = this.bpBranchCell(g, beliefs);
+        if (cell < 0) return;
+        const order = beliefs[cell] >= 0.5 ? [F, E] : [E, F];
+        for (const v of order) {
+          const g2 = g.slice();
+          g2[cell] = v;
+          visit(g2, cell);
+          if (solution || this.outOfBudget()) return;
+        }
+      };
+      visit(start, -1);
+      this.budget = workCeiling;
+      if (solution) return solution;
+
+      if (this.work >= workCeiling) break;
+    }
     return solution;
   }
 
-  // Unknown cell with the most extreme BP belief (closest to 0 or 1).
   bpBranchCell(g, beliefs) {
     let best = -1, bestScore = -1;
     for (let i = 0; i < g.length; i++) {
@@ -277,10 +276,6 @@ class Solver {
     return best;
   }
 
-  // Loopy belief propagation on the row/column factor graph, from the current
-  // partial grid. Returns per-cell P(filled) for unknown cells (fixed cells
-  // keep 0/1). Line marginals come from a weighted forward/backward DP over
-  // block placements, with cavity weights from the other direction's messages.
   bp(g, rounds) {
     const { w, h, p } = this;
     const N = w * h;
@@ -291,16 +286,14 @@ class Solver {
     const maxL = Math.max(w, h);
     let maxK = 0;
     for (const c of [...p.rows, ...p.cols]) if (c.length > maxK) maxK = c.length;
-    // Weighted line DP scratch: fwd/bwd are (maxK+1) x (maxL+1) log-free weights.
+
     const fwd = new Float64Array((maxK + 1) * (maxL + 1));
     const bwd = new Float64Array((maxK + 1) * (maxL + 1));
     const wF = new Float64Array(maxL);
     const wE = new Float64Array(maxL);
     const diff = new Float64Array(maxL + 1);
     const clamp = (v) => (v < 0.001 ? 0.001 : v > 0.999 ? 0.999 : v);
-    // One line's factor-to-cell messages. `fixed` holds the line's cell states
-    // (U/F/E); `cav` the cavity P(filled) from the other direction. Writes
-    // P(filled) messages into `out` for unknown cells.
+
     const lineMsg = (fixed, clue, cav, out) => {
       const L = fixed.length, k = clue.length;
       const W = L + 1;
@@ -350,7 +343,7 @@ class Solver {
           bwd[base + i] = v;
         }
       }
-      // filledWeight per cell via range-add difference array over placements.
+
       diff.fill(0, 0, L + 1);
       for (let j = 0; j < k; j++) {
         const len = clue[j];
@@ -372,11 +365,11 @@ class Solver {
       for (let c = 0; c < L; c++) {
         run += diff[c];
         if (fixed[c] !== U) continue;
-        const filledW = run; // includes wF[c]
+        const filledW = run;
         let emptyW = 0;
         for (let j = 0; j <= k; j++) emptyW += fwd[j * W + c] * bwd[j * W + c + 1];
-        emptyW *= wE[c]; // includes wE[c]
-        // Divide out the cell's own cavity weight to get the factor message.
+        emptyW *= wE[c];
+
         const mF = (filledW / wF[c]) / (filledW / wF[c] + emptyW / wE[c]);
         out[c] = clamp(mF);
       }
@@ -424,7 +417,6 @@ class Solver {
   }
 }
 
-// ---------- driver ----------
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(I).sort();
